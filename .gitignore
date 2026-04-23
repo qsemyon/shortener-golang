@@ -1,0 +1,11 @@
+shortener
+*.exe
+*.exe~
+
+*.syso
+
+links.json
+
+.idea/
+.vscode/
+go.work
