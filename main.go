@@ -77,36 +77,41 @@ func main() {
 	a.refresh()
 
 	go a.serve()
+	go a.runWindow()
+
+	app.Main()
+}
+
+func (a *App) runWindow() {
+	w := new(app.Window)
+	w.Option(app.Title("Shortener"), app.Size(unit.Dp(450), unit.Dp(750)))
+
+	a.th = material.NewTheme()
+	a.th.Shaper = text.NewShaper(text.WithCollection(gofont.Collection()))
+	a.uIn.SingleLine, a.uIn.Submit = true, true
+	a.aIn.SingleLine, a.aIn.Submit = true, true
+
 	go func() {
-		w := new(app.Window)
-		w.Option(app.Title("Shortener"), app.Size(unit.Dp(450), unit.Dp(750)))
-		a.th = material.NewTheme()
-		a.th.Shaper = text.NewShaper(text.WithCollection(gofont.Collection()))
-		a.uIn.SingleLine, a.uIn.Submit = true, true
-		a.aIn.SingleLine, a.aIn.Submit = true, true
-
-		go func() {
-			for range a.wakeup {
-				w.Invalidate()
-			}
-		}()
-
-		var ops op.Ops
-		for {
-			e := w.Event()
-			switch e := e.(type) {
-			case app.DestroyEvent:
-				os.Exit(0)
-			case app.FrameEvent:
-				gtx := app.NewContext(&ops, e)
-				a.events(gtx, w)
-				paint.Fill(gtx.Ops, ColBg)
-				a.draw(gtx)
-				e.Frame(gtx.Ops)
-			}
+		for range a.wakeup {
+			w.Invalidate()
 		}
 	}()
-	app.Main()
+
+	var ops op.Ops
+	for {
+		e := w.Event()
+		switch e := e.(type) {
+		case app.DestroyEvent:
+			a.save()
+			os.Exit(0)
+		case app.FrameEvent:
+			gtx := app.NewContext(&ops, e)
+			a.events(gtx, w)
+			paint.Fill(gtx.Ops, ColBg)
+			a.draw(gtx)
+			e.Frame(gtx.Ops)
+		}
+	}
 }
 
 func (a *App) events(gtx layout.Context, w *app.Window) {
@@ -189,142 +194,229 @@ func (a *App) process(gtx layout.Context) {
 }
 
 func (a *App) draw(gtx layout.Context) layout.Dimensions {
-	return layout.UniformInset(unit.Dp(30)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				t := material.H4(a.th, "Shortener")
-				t.Color = ColWhite
-				return layout.Inset{Bottom: 25}.Layout(gtx, t.Layout)
-			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return a.layoutInput(gtx, &a.uIn, "Ссылка", &a.uClk) }),
-			layout.Rigid(layout.Spacer{Height: 15}.Layout),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.layoutInput(gtx, &a.aIn, "Свой путь", &a.aClk)
-			}),
-			layout.Rigid(layout.Spacer{Height: 20}.Layout),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				b := material.Button(a.th, &a.btn, "СОКРАТИТЬ")
-				b.Background = ColRed
-				return b.Layout(gtx)
-			}),
-			layout.Rigid(a.layoutRes),
-			layout.Flexed(1, a.layoutHistory),
-		)
+	title := material.H4(a.th, "Shortener")
+	title.Color = ColWhite
+
+	btn := material.Button(a.th, &a.btn, "СОКРАТИТЬ")
+	btn.Background = ColRed
+
+	header := layout.Inset{Bottom: 25}.Layout
+
+	wideBtn := func(gtx layout.Context) layout.Dimensions {
+		gtx.Constraints.Min.X = gtx.Constraints.Max.X
+		return layout.Inset{Top: 20}.Layout(gtx, btn.Layout)
+	}
+
+	children := []layout.FlexChild{
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return header(gtx, title.Layout) }),
+		layout.Rigid(a.layoutInputs),
+		layout.Rigid(wideBtn),
+		layout.Rigid(a.layoutRes),
+		layout.Flexed(1, a.layoutHistory),
+	}
+
+	return layout.UniformInset(30).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 	})
+}
+
+func (a *App) layoutInputs(gtx layout.Context) layout.Dimensions {
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return a.layoutInput(gtx, &a.uIn, "Ссылка", &a.uClk)
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(15)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return a.layoutInput(gtx, &a.aIn, "Свой путь", &a.aClk)
+		}),
+	)
 }
 
 func (a *App) layoutInput(gtx layout.Context, ed *widget.Editor, hint string, clk *widget.Clickable) layout.Dimensions {
 	if clk.Clicked(gtx) {
 		gtx.Execute(key.FocusCmd{Tag: ed})
 	}
-	return layout.Stack{}.Layout(gtx,
-		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			r := image.Rect(0, 0, gtx.Constraints.Max.X, gtx.Dp(45))
-			paint.FillShape(gtx.Ops, ColInputBg, clip.RRect{Rect: r, NE: 4, NW: 4, SE: 4, SW: 4}.Op(gtx.Ops))
-			return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{Size: r.Max} })
-		}),
-		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(12).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				e := material.Editor(a.th, ed, hint)
-				e.Color, e.HintColor = ColWhite, color.NRGBA{R: 120, G: 120, B: 120, A: 255}
-				return e.Layout(gtx)
-			})
-		}),
-	)
+
+	size := image.Pt(gtx.Constraints.Max.X, gtx.Dp(45))
+
+	stack := clip.UniformRRect(image.Rectangle{Max: size}, 4).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, ColInputBg)
+	stack.Pop()
+
+	clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Dimensions{Size: size}
+	})
+
+	e := material.Editor(a.th, ed, hint)
+	e.Color = ColWhite
+	e.HintColor = color.NRGBA{120, 120, 120, 255}
+
+	return layout.Inset{Top: 12, Bottom: 12, Left: 12, Right: 12}.Layout(gtx, e.Layout)
 }
 
 func (a *App) layoutRes(gtx layout.Context) layout.Dimensions {
 	if a.res == "" {
 		return layout.Dimensions{}
 	}
-	return layout.Inset{Top: 24}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						l := material.Body1(a.th, a.res)
-						l.Color = ColWhite
-						if a.isErr {
-							l.Color = ColRed
-						}
-						return l.Layout(gtx)
-					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if a.isErr {
-							return layout.Dimensions{}
-						}
-						b := material.Button(a.th, &a.cBtn, a.copyMsg)
-						b.Background = ColGray
-						return b.Layout(gtx)
-					}),
-				)
-			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				if a.isErr {
-					return layout.Dimensions{}
-				}
-				return layout.Inset{Top: 20}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					sz := gtx.Dp(180)
-					return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints = layout.Exact(image.Pt(sz, sz))
-						paint.FillShape(gtx.Ops, ColWhite, clip.Rect{Max: gtx.Constraints.Min}.Op())
-						return layout.UniformInset(8).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							a.qrImg.Filter = paint.FilterNearest
-							return widget.Image{Src: a.qrImg, Fit: widget.Contain}.Layout(gtx)
-						})
-					})
-				})
-			}),
-		)
+
+	topMargin := gtx.Dp(24)
+	trans := op.Offset(image.Pt(0, topMargin)).Push(gtx.Ops)
+
+	children := []layout.FlexChild{
+		layout.Rigid(a.layoutResTextAndCopy),
+		layout.Rigid(a.layoutResQR),
+	}
+
+	dims := layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx, children...)
+	trans.Pop()
+
+	dims.Size.Y += topMargin
+	return dims
+}
+
+func (a *App) layoutResTextAndCopy(gtx layout.Context) layout.Dimensions {
+	col := ColWhite
+	if a.isErr {
+		col = ColRed
+	}
+
+	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			t := material.Body2(a.th, a.res)
+			t.Color = col
+			return t.Layout(gtx)
+		}),
+		layout.Rigid(a.layoutCopyBtn),
+	)
+}
+
+func (a *App) layoutCopyBtn(gtx layout.Context) layout.Dimensions {
+	if a.isErr {
+		return layout.Dimensions{}
+	}
+
+	b := material.Button(a.th, &a.cBtn, a.copyMsg)
+	b.Background = ColGray
+	return b.Layout(gtx)
+}
+
+func (a *App) layoutResQR(gtx layout.Context) layout.Dimensions {
+	if a.isErr {
+		return layout.Dimensions{}
+	}
+
+	topMargin := gtx.Dp(20)
+
+	gtx.Constraints.Max.Y -= topMargin
+
+	trans := op.Offset(image.Pt(0, topMargin)).Push(gtx.Ops)
+
+	gtx.Constraints.Min.X = gtx.Constraints.Max.X
+
+	dims := layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return a.drawQRCode(gtx, 180)
+	})
+	trans.Pop()
+
+	dims.Size.Y += topMargin
+	return dims
+}
+
+func (a *App) drawQRCode(gtx layout.Context, size int) layout.Dimensions {
+	sz := gtx.Dp(unit.Dp(float32(size)))
+	gtx.Constraints = layout.Exact(image.Pt(sz, sz))
+
+	paint.FillShape(gtx.Ops, ColWhite, clip.Rect{Max: gtx.Constraints.Min}.Op())
+
+	return layout.UniformInset(unit.Dp(8)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		a.qrImg.Filter = paint.FilterNearest
+		img := widget.Image{Src: a.qrImg, Fit: widget.Contain}
+		return img.Layout(gtx)
 	})
 }
 
 func (a *App) layoutHistory(gtx layout.Context) layout.Dimensions {
 	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if len(a.keys) == 0 {
+	hasKeys := len(a.keys) > 0
+	a.mu.RUnlock()
+
+	if !hasKeys {
 		return layout.Dimensions{}
 	}
-	return layout.Inset{Top: 30}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				l := material.Caption(a.th, "ИСТОРИЯ")
-				l.Color = ColRed
-				return layout.Inset{Bottom: 10}.Layout(gtx, l.Layout)
-			}),
-			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				return a.list.Layout(gtx, len(a.keys), func(gtx layout.Context, i int) layout.Dimensions {
-					k := a.keys[i]
-					item := a.urls[k]
-					return layout.Inset{Bottom: 8}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-								txt := material.Body2(a.th, fmt.Sprintf("/%s  •  %d clk", k, item.Clicks))
-								txt.Color = ColWhite
-								return txt.Layout(gtx)
-							}),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								sz := gtx.Dp(28)
-								gtx.Constraints = layout.Exact(image.Pt(sz, sz))
-								bg := ColGray
-								if item.DelBtn.Hovered() {
-									bg = ColRed
-								}
-								return item.DelBtn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									paint.FillShape(gtx.Ops, bg, clip.RRect{Rect: image.Rect(0, 0, sz, sz), NE: 4, NW: 4, SE: 4, SW: 4}.Op(gtx.Ops))
-									return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										ic := material.Caption(a.th, "✕")
-										ic.Color = ColWhite
-										return ic.Layout(gtx)
-									})
-								})
-							}),
-						)
-					})
-				})
-			}),
-		)
+
+	topOffset := gtx.Dp(30)
+	trans := op.Offset(image.Pt(0, topOffset)).Push(gtx.Ops)
+
+	children := []layout.FlexChild{
+		layout.Rigid(a.layoutHistoryHeader),
+		layout.Flexed(1, a.layoutHistoryList),
+	}
+
+	dims := layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+	trans.Pop()
+
+	dims.Size.Y += topOffset
+	return dims
+}
+
+func (a *App) layoutHistoryList(gtx layout.Context) layout.Dimensions {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	return a.list.Layout(gtx, len(a.keys), func(gtx layout.Context, i int) layout.Dimensions {
+		return a.layoutHistoryRow(gtx, a.keys[i])
 	})
+}
+
+func (a *App) layoutHistoryHeader(gtx layout.Context) layout.Dimensions {
+	return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		l := material.Caption(a.th, "ИСТОРИЯ")
+		l.Color = ColRed
+		return l.Layout(gtx)
+	})
+}
+
+func (a *App) layoutHistoryRow(gtx layout.Context, key string) layout.Dimensions {
+	item := a.urls[key]
+	return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return a.layoutHistoryFlex(gtx, key, item)
+	})
+}
+
+func (a *App) layoutHistoryFlex(gtx layout.Context, key string, item *Item) layout.Dimensions {
+	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			t := material.Body2(a.th, fmt.Sprintf("/%s  •  %d clk", key, item.Clicks))
+			t.Color = ColWhite
+			return t.Layout(gtx)
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return a.layoutDeleteBtn(gtx, &item.DelBtn)
+		}),
+	)
+}
+
+func (a *App) layoutDeleteBtn(gtx layout.Context, btn *widget.Clickable) layout.Dimensions {
+	sz := image.Pt(gtx.Dp(28), gtx.Dp(28))
+	gtx.Constraints = layout.Exact(sz)
+
+	bg := ColGray
+	if btn.Hovered() {
+		bg = ColRed
+	}
+
+	stack := clip.UniformRRect(image.Rectangle{Max: sz}, 4).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, bg)
+	stack.Pop()
+
+	btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Dimensions{Size: sz}
+	})
+
+	ic := material.Caption(a.th, "✕")
+	ic.Color = ColWhite
+
+	return layout.Center.Layout(gtx, ic.Layout)
 }
 
 func (a *App) refresh() {
@@ -341,21 +433,25 @@ func (a *App) save() {
 }
 
 func (a *App) serve() {
-	http.ListenAndServe(":8080", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		item, exists := a.urls[strings.TrimPrefix(r.URL.Path, "/")]
 		if exists {
 			item.Clicks++
 			a.save()
-			a.mu.Unlock()
-			select {
-			case a.wakeup <- struct{}{}:
-			default:
-			}
-			http.Redirect(w, r, item.LongURL, http.StatusFound)
-			return
 		}
 		a.mu.Unlock()
-		fmt.Fprint(w, "Not found")
-	}))
+
+		if !exists {
+			fmt.Fprint(w, "Not found")
+			return
+		}
+
+		select {
+		case a.wakeup <- struct{}{}:
+		default:
+		}
+		http.Redirect(w, r, item.LongURL, http.StatusFound)
+	}
+	http.ListenAndServe(":8080", http.HandlerFunc(handler))
 }
