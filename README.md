@@ -1,6 +1,6 @@
 # Shortener
 
-![Shortener](shortener.png)
+<img src="shortener.png" width="300">
 
 Локальный сервис сокращения URL-адресов с нативным графическим интерфейсом и встроенным генератором QR-кодов. Разработано на Go с использованием библиотеки Gio (gioui.org)
 
@@ -20,14 +20,25 @@
 - **Аналитика:** Отслеживание кликов в реальном времени и управление историей
 - **Интеграция с ОС:** Поддержка системного буфера обмена и ресурсов Windows
 
+## Структура данных
+Файл links.json использует следующую схему:
+```JSON
+{
+  "alias": {
+    "long_url": "https://google.com",
+    "clicks": 4,
+    "created_at": "2026-04-21T15:00:00Z"
+  }
+}
+```
+
 ## Установка
 
 1. Клонировать репозиторий:
 ```bash
-git clone https://github.com/qsemyon/shortener-golang
-cd shortener-golang
+git clone https://github.com/qsemyon/shortener
+cd shortener
 ```
-
 2. Установить зависимости:
 ```bash
 go mod tidy
@@ -36,7 +47,7 @@ go mod tidy
 ```bash
 go run .
 ```
-## Сборка для Production (Windows)
+## Сборка (Windows)
 1. Установить утилиту для работы с ресурсами
 ```bash
 go install github.com/akavel/rsrc@latest
@@ -48,15 +59,4 @@ rsrc -arch amd64 -ico url.ico -o main.syso
 3. Компиляция
 ```bash
 go build -ldflags="-H windowsgui -s -w" -o "Shortener.exe" .
-```
-## Структура данных
-Файл links.json использует следующую схему:
-```JSON
-{
-  "alias": {
-    "long_url": "https://google.com",
-    "clicks": 4,
-    "created_at": "2026-04-21T15:00:00Z"
-  }
-}
 ```
