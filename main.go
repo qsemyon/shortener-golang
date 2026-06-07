@@ -1,17 +1,13 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
-	"math/rand"
 	"net/http"
-	"net/url"
 	"os"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"gioui.org/app"
@@ -39,44 +35,68 @@ var (
 )
 
 type Item struct {
+	Key       string    `json:"key"`
 	LongURL   string    `json:"long_url"`
 	Clicks    int       `json:"clicks"`
 	CreatedAt time.Time `json:"created_at"`
-	DelBtn    widget.Clickable
+}
+
+type FormPanel struct {
+	urlInput   widget.Editor
+	aliasInput widget.Editor
+	urlClick   widget.Clickable
+	aliasClick widget.Clickable
+	shortenBtn widget.Clickable
+}
+
+type DisplayState struct {
+	resultURL    string
+	copyMessage  string
+	qrImage      paint.ImageOp
+	isError      bool
+	copyBtn      widget.Clickable
+	historyItems []Item
+	deleteClicks []widget.Clickable
 }
 
 type App struct {
-	mu     sync.RWMutex
-	urls   map[string]*Item
-	keys   []string
-	wakeup chan struct{}
-	th     *material.Theme
+	window      *app.Window
+	theme       *material.Theme
+	storage     Repository
+	form        FormPanel
+	display     DisplayState
+	historyList layout.List
+}
 
-	uIn, aIn   widget.Editor
-	uClk, aClk widget.Clickable
-	btn, cBtn  widget.Clickable
-	list       layout.List
-
-	res, copyMsg string
-	qrImg        paint.ImageOp
-	isErr        bool
+func NewApp(repo Repository) *App {
+	return &App{
+		storage: repo,
+		display: DisplayState{
+			copyMessage: "Copy",
+		},
+	}
 }
 
 func main() {
 	clipboard.Init()
-	a := &App{
-		urls:    make(map[string]*Item),
-		wakeup:  make(chan struct{}, 1),
-		copyMsg: "Copy",
-	}
-	a.list.Axis = layout.Vertical
 
-	if f, err := os.ReadFile("links.json"); err == nil {
-		json.Unmarshal(f, &a.urls)
+	storagePath := os.Getenv("STORAGE_PATH")
+	if storagePath == "" {
+		storagePath = "links.json"
 	}
+
+	storage := NewStorage(storagePath)
+	a := NewApp(storage)
+	a.historyList.Axis = layout.Vertical
+
 	a.refresh()
 
-	go a.serve()
+	addr := os.Getenv("PORT")
+	if addr == "" {
+		addr = ":8080"
+	}
+
+	go a.serve(addr)
 	go a.runWindow()
 
 	app.Main()
@@ -85,28 +105,23 @@ func main() {
 func (a *App) runWindow() {
 	w := new(app.Window)
 	w.Option(app.Title("Shortener"), app.Size(unit.Dp(450), unit.Dp(750)))
+	a.window = w
 
-	a.th = material.NewTheme()
-	a.th.Shaper = text.NewShaper(text.WithCollection(gofont.Collection()))
-	a.uIn.SingleLine, a.uIn.Submit = true, true
-	a.aIn.SingleLine, a.aIn.Submit = true, true
-
-	go func() {
-		for range a.wakeup {
-			w.Invalidate()
-		}
-	}()
+	a.theme = material.NewTheme()
+	a.theme.Shaper = text.NewShaper(text.WithCollection(gofont.Collection()))
+	a.form.urlInput.SingleLine, a.form.urlInput.Submit = true, true
+	a.form.aliasInput.SingleLine, a.form.aliasInput.Submit = true, true
 
 	var ops op.Ops
+
 	for {
 		e := w.Event()
 		switch e := e.(type) {
 		case app.DestroyEvent:
-			a.save()
 			os.Exit(0)
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
-			a.events(gtx, w)
+			a.events(gtx)
 			paint.Fill(gtx.Ops, ColBg)
 			a.draw(gtx)
 			e.Frame(gtx.Ops)
@@ -114,10 +129,10 @@ func (a *App) runWindow() {
 	}
 }
 
-func (a *App) events(gtx layout.Context, w *app.Window) {
-	submit := a.btn.Clicked(gtx)
+func (a *App) events(gtx layout.Context) {
+	submit := a.form.shortenBtn.Clicked(gtx)
 	for {
-		ev, ok := a.uIn.Update(gtx)
+		ev, ok := a.form.urlInput.Update(gtx)
 		if !ok {
 			break
 		}
@@ -126,7 +141,7 @@ func (a *App) events(gtx layout.Context, w *app.Window) {
 		}
 	}
 	for {
-		ev, ok := a.aIn.Update(gtx)
+		ev, ok := a.form.aliasInput.Update(gtx)
 		if !ok {
 			break
 		}
@@ -138,66 +153,52 @@ func (a *App) events(gtx layout.Context, w *app.Window) {
 		a.process(gtx)
 	}
 
-	if a.cBtn.Clicked(gtx) {
-		clipboard.Write(clipboard.FmtText, []byte(a.res))
-		a.copyMsg = "Copied"
-		time.AfterFunc(2*time.Second, func() { a.copyMsg = "Copy"; a.wakeup <- struct{}{} })
+	if a.display.copyBtn.Clicked(gtx) {
+		clipboard.Write(clipboard.FmtText, []byte(a.display.resultURL))
+		a.display.copyMessage = "Copied"
+		time.AfterFunc(2*time.Second, func() {
+			a.display.copyMessage = "Copy"
+			a.window.Invalidate()
+		})
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for k, v := range a.urls {
-		if v.DelBtn.Clicked(gtx) {
-			delete(a.urls, k)
+	for i := 0; i < len(a.display.deleteClicks); i++ {
+		if a.display.deleteClicks[i].Clicked(gtx) {
+			a.storage.Delete(a.display.historyItems[i].Key)
 			a.refresh()
-			a.save()
-			break
 		}
 	}
 }
 
 func (a *App) process(gtx layout.Context) {
-	u, al := strings.TrimSpace(a.uIn.Text()), strings.TrimSpace(a.aIn.Text())
+	u := strings.TrimSpace(a.form.urlInput.Text())
+	al := strings.TrimSpace(a.form.aliasInput.Text())
 
-	if u == "" {
-		a.res, a.isErr = "Введи ссылку", true
+	k, err := a.Shorten(u, al)
+	if err != nil {
+		a.display.resultURL = err.Error()
+		a.display.isError = true
 		return
 	}
-
-	if !strings.HasPrefix(u, "http") {
-		u = "https://" + u
-	}
-
-	parsed, err := url.ParseRequestURI(u)
-	if err != nil || !strings.Contains(parsed.Host, ".") {
-		a.res, a.isErr = "Некорректный URL", true
-		return
-	}
-
-	if al == "" {
-		al = fmt.Sprintf("%x", rand.Int31())[:4]
-	}
-
-	a.mu.Lock()
-	a.urls[al] = &Item{LongURL: u, CreatedAt: time.Now()}
 	a.refresh()
-	a.save()
-	a.mu.Unlock()
 
-	a.res, a.isErr = "http://localhost:8080/"+al, false
-	q, _ := qrcode.New(a.res, qrcode.Medium)
-	a.qrImg = paint.NewImageOp(q.Image(512))
+	a.display.resultURL = "http://localhost:8080/" + k
+	a.display.isError = false
 
-	a.uIn.SetText("")
-	a.aIn.SetText("")
+	if img, err := generateQR(a.display.resultURL); err == nil {
+		a.display.qrImage = img
+	}
+
+	a.form.urlInput.SetText("")
+	a.form.aliasInput.SetText("")
 	gtx.Execute(key.FocusCmd{Tag: nil})
 }
 
 func (a *App) draw(gtx layout.Context) layout.Dimensions {
-	title := material.H4(a.th, "Shortener")
+	title := material.H4(a.theme, "Shortener")
 	title.Color = ColWhite
 
-	btn := material.Button(a.th, &a.btn, "СОКРАТИТЬ")
+	btn := material.Button(a.theme, &a.form.shortenBtn, "Сократить")
 	btn.Background = ColRed
 
 	header := layout.Inset{Bottom: 25}.Layout
@@ -223,11 +224,11 @@ func (a *App) draw(gtx layout.Context) layout.Dimensions {
 func (a *App) layoutInputs(gtx layout.Context) layout.Dimensions {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.layoutInput(gtx, &a.uIn, "Ссылка", &a.uClk)
+			return a.layoutInput(gtx, &a.form.urlInput, "Ссылка", &a.form.urlClick)
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(15)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.layoutInput(gtx, &a.aIn, "Свой путь", &a.aClk)
+			return a.layoutInput(gtx, &a.form.aliasInput, "Своя ссылка", &a.form.aliasClick)
 		}),
 	)
 }
@@ -247,15 +248,15 @@ func (a *App) layoutInput(gtx layout.Context, ed *widget.Editor, hint string, cl
 		return layout.Dimensions{Size: size}
 	})
 
-	e := material.Editor(a.th, ed, hint)
+	e := material.Editor(a.theme, ed, hint)
 	e.Color = ColWhite
-	e.HintColor = color.NRGBA{120, 120, 120, 255}
+	e.HintColor = color.NRGBA{R: 120, G: 120, B: 120, A: 255}
 
 	return layout.Inset{Top: 12, Bottom: 12, Left: 12, Right: 12}.Layout(gtx, e.Layout)
 }
 
 func (a *App) layoutRes(gtx layout.Context) layout.Dimensions {
-	if a.res == "" {
+	if a.display.resultURL == "" {
 		return layout.Dimensions{}
 	}
 
@@ -263,8 +264,8 @@ func (a *App) layoutRes(gtx layout.Context) layout.Dimensions {
 	trans := op.Offset(image.Pt(0, topMargin)).Push(gtx.Ops)
 
 	children := []layout.FlexChild{
-		layout.Rigid(a.layoutResTextAndCopy),
-		layout.Rigid(a.layoutResQR),
+		layout.Rigid(a.layoutResultField),
+		layout.Rigid(a.layoutResultQR),
 	}
 
 	dims := layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx, children...)
@@ -274,43 +275,40 @@ func (a *App) layoutRes(gtx layout.Context) layout.Dimensions {
 	return dims
 }
 
-func (a *App) layoutResTextAndCopy(gtx layout.Context) layout.Dimensions {
+func (a *App) layoutResultField(gtx layout.Context) layout.Dimensions {
 	col := ColWhite
-	if a.isErr {
+	if a.display.isError {
 		col = ColRed
 	}
 
-	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			t := material.Body2(a.th, a.res)
-			t.Color = col
-			return t.Layout(gtx)
-		}),
-		layout.Rigid(a.layoutCopyBtn),
-	)
-}
+	textLabel := layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+		t := material.Body2(a.theme, a.display.resultURL)
+		t.Color = col
+		return t.Layout(gtx)
+	})
 
-func (a *App) layoutCopyBtn(gtx layout.Context) layout.Dimensions {
-	if a.isErr {
-		return layout.Dimensions{}
+	if a.display.isError {
+		return layout.Flex{Alignment: layout.Middle}.Layout(gtx, textLabel)
 	}
 
-	b := material.Button(a.th, &a.cBtn, a.copyMsg)
-	b.Background = ColGray
-	return b.Layout(gtx)
+	copyBtn := layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		b := material.Button(a.theme, &a.display.copyBtn, a.display.copyMessage)
+		b.Background = ColGray
+		return b.Layout(gtx)
+	})
+
+	return layout.Flex{Alignment: layout.Middle}.Layout(gtx, textLabel, copyBtn)
 }
 
-func (a *App) layoutResQR(gtx layout.Context) layout.Dimensions {
-	if a.isErr {
+func (a *App) layoutResultQR(gtx layout.Context) layout.Dimensions {
+	if a.display.isError {
 		return layout.Dimensions{}
 	}
 
 	topMargin := gtx.Dp(20)
-
 	gtx.Constraints.Max.Y -= topMargin
 
 	trans := op.Offset(image.Pt(0, topMargin)).Push(gtx.Ops)
-
 	gtx.Constraints.Min.X = gtx.Constraints.Max.X
 
 	dims := layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -329,71 +327,57 @@ func (a *App) drawQRCode(gtx layout.Context, size int) layout.Dimensions {
 	paint.FillShape(gtx.Ops, ColWhite, clip.Rect{Max: gtx.Constraints.Min}.Op())
 
 	return layout.UniformInset(unit.Dp(8)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		a.qrImg.Filter = paint.FilterNearest
-		img := widget.Image{Src: a.qrImg, Fit: widget.Contain}
+		a.display.qrImage.Filter = paint.FilterNearest
+		img := widget.Image{Src: a.display.qrImage, Fit: widget.Contain}
 		return img.Layout(gtx)
 	})
 }
 
 func (a *App) layoutHistory(gtx layout.Context) layout.Dimensions {
-	a.mu.RLock()
-	hasKeys := len(a.keys) > 0
-	a.mu.RUnlock()
-
-	if !hasKeys {
+	if len(a.display.historyItems) == 0 {
 		return layout.Dimensions{}
 	}
 
 	topOffset := gtx.Dp(30)
 	trans := op.Offset(image.Pt(0, topOffset)).Push(gtx.Ops)
 
-	children := []layout.FlexChild{
-		layout.Rigid(a.layoutHistoryHeader),
-		layout.Flexed(1, a.layoutHistoryList),
-	}
+	header := layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			l := material.Caption(a.theme, "ИСТОРИЯ")
+			l.Color = ColRed
+			return l.Layout(gtx)
+		})
+	})
 
-	dims := layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+	list := layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+		return a.historyList.Layout(gtx, len(a.display.historyItems), func(gtx layout.Context, i int) layout.Dimensions {
+			return a.layoutHistoryRow(gtx, i)
+		})
+	})
+
+	dims := layout.Flex{Axis: layout.Vertical}.Layout(gtx, header, list)
 	trans.Pop()
 
 	dims.Size.Y += topOffset
 	return dims
 }
 
-func (a *App) layoutHistoryList(gtx layout.Context) layout.Dimensions {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
+func (a *App) layoutHistoryRow(gtx layout.Context, index int) layout.Dimensions {
+	item := a.display.historyItems[index]
 
-	return a.list.Layout(gtx, len(a.keys), func(gtx layout.Context, i int) layout.Dimensions {
-		return a.layoutHistoryRow(gtx, a.keys[i])
+	label := layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+		t := material.Body2(a.theme, fmt.Sprintf("/%s  •  %d clk", item.Key, item.Clicks))
+		t.Color = ColWhite
+		return t.Layout(gtx)
 	})
-}
 
-func (a *App) layoutHistoryHeader(gtx layout.Context) layout.Dimensions {
-	return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		l := material.Caption(a.th, "ИСТОРИЯ")
-		l.Color = ColRed
-		return l.Layout(gtx)
+	button := layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		return a.layoutDeleteBtn(gtx, &a.display.deleteClicks[index])
 	})
-}
 
-func (a *App) layoutHistoryRow(gtx layout.Context, key string) layout.Dimensions {
-	item := a.urls[key]
 	return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return a.layoutHistoryFlex(gtx, key, item)
+		return layout.Flex{Alignment: layout.Middle}.Layout(gtx, label, button)
 	})
-}
-
-func (a *App) layoutHistoryFlex(gtx layout.Context, key string, item *Item) layout.Dimensions {
-	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			t := material.Body2(a.th, fmt.Sprintf("/%s  •  %d clk", key, item.Clicks))
-			t.Color = ColWhite
-			return t.Layout(gtx)
-		}),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.layoutDeleteBtn(gtx, &item.DelBtn)
-		}),
-	)
 }
 
 func (a *App) layoutDeleteBtn(gtx layout.Context, btn *widget.Clickable) layout.Dimensions {
@@ -413,45 +397,56 @@ func (a *App) layoutDeleteBtn(gtx layout.Context, btn *widget.Clickable) layout.
 		return layout.Dimensions{Size: sz}
 	})
 
-	ic := material.Caption(a.th, "✕")
+	ic := material.Caption(a.theme, "✕")
 	ic.Color = ColWhite
 
 	return layout.Center.Layout(gtx, ic.Layout)
 }
 
 func (a *App) refresh() {
-	a.keys = make([]string, 0, len(a.urls))
-	for k := range a.urls {
-		a.keys = append(a.keys, k)
+	all := a.storage.GetAll()
+	keys := make([]string, 0, len(all))
+	for k := range all {
+		keys = append(keys, k)
 	}
-	sort.Slice(a.keys, func(i, j int) bool { return a.urls[a.keys[i]].CreatedAt.After(a.urls[a.keys[j]].CreatedAt) })
+	sort.Slice(keys, func(i, j int) bool {
+		return all[keys[i]].CreatedAt.After(all[keys[j]].CreatedAt)
+	})
+
+	a.display.historyItems = make([]Item, len(keys))
+	a.display.deleteClicks = make([]widget.Clickable, len(keys))
+	for i, k := range keys {
+		item := all[k]
+		item.Key = k
+		a.display.historyItems[i] = item
+	}
 }
 
-func (a *App) save() {
-	js, _ := json.MarshalIndent(a.urls, "", " ")
-	os.WriteFile("links.json", js, 0644)
+func generateQR(text string) (paint.ImageOp, error) {
+	q, err := qrcode.New(text, qrcode.Medium)
+	if err != nil {
+		return paint.ImageOp{}, err
+	}
+	return paint.NewImageOp(q.Image(512)), nil
 }
 
-func (a *App) serve() {
-	handler := func(w http.ResponseWriter, r *http.Request) {
-		a.mu.Lock()
-		item, exists := a.urls[strings.TrimPrefix(r.URL.Path, "/")]
-		if exists {
-			item.Clicks++
-			a.save()
-		}
-		a.mu.Unlock()
+func (a *App) serve(addr string) {
+	http.ListenAndServe(addr, http.HandlerFunc(a.handleRedirect))
+}
 
-		if !exists {
-			fmt.Fprint(w, "Not found")
-			return
-		}
+func (a *App) handleRedirect(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimPrefix(r.URL.Path, "/")
+	item, exists := a.storage.IncrementClicks(key)
 
-		select {
-		case a.wakeup <- struct{}{}:
-		default:
-		}
-		http.Redirect(w, r, item.LongURL, http.StatusFound)
+	if !exists {
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, "Not found")
+		return
 	}
-	http.ListenAndServe(":8080", http.HandlerFunc(handler))
+
+	a.refresh()
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+	http.Redirect(w, r, item.LongURL, http.StatusFound)
 }
