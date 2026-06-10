@@ -9,6 +9,26 @@ import (
 	"time"
 )
 
+type Item struct {
+	Key       string
+	LongURL   string
+	Clicks    int
+	CreatedAt time.Time
+}
+
+type LinkService struct {
+	storage  Repository
+	onUpdate func()
+}
+
+func NewLinkService(repo Repository) *LinkService {
+	return &LinkService{storage: repo}
+}
+
+func (s *LinkService) OnUpdate(fn func()) {
+	s.onUpdate = fn
+}
+
 func generateDefaultKey() (string, error) {
 	b := make([]byte, 2)
 	if _, err := rand.Read(b); err != nil {
@@ -17,7 +37,7 @@ func generateDefaultKey() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func (a *App) Shorten(rawURL, customKey string) (string, error) {
+func (s *LinkService) Shorten(rawURL, customKey string) (string, error) {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		return "", errors.New("Введи ссылку")
@@ -35,16 +55,52 @@ func (a *App) Shorten(rawURL, customKey string) (string, error) {
 	key := strings.TrimSpace(customKey)
 	if key == "" {
 		var err error
-		key, err = generateDefaultKey()
-		if err != nil {
-			return "", err
+		for {
+			key, err = generateDefaultKey()
+			if err != nil {
+				return "", err
+			}
+			if _, exists := s.storage.Get(key); !exists {
+				break
+			}
+		}
+	} else {
+		if _, exists := s.storage.Get(key); exists {
+			return "", errors.New("Ключ уже занят")
 		}
 	}
 
-	a.storage.Set(key, Item{
+	s.storage.Set(key, Item{
 		LongURL:   u,
 		CreatedAt: time.Now(),
 	})
 
 	return key, nil
+}
+
+func (s *LinkService) GetAll() map[string]Item {
+	return s.storage.GetAll()
+}
+
+func (s *LinkService) Delete(key string) {
+	s.storage.Delete(key)
+}
+
+func (s *LinkService) GetAndRecordClick(key string) (Item, error) {
+	item, ok := s.storage.IncrementClicks(key)
+	if !ok {
+		return Item{}, errors.New("not found")
+	}
+	if s.onUpdate != nil {
+		s.onUpdate()
+	}
+	return item, nil
+}
+
+func (s *LinkService) Get(key string) (Item, error) {
+	item, ok := s.storage.Get(key)
+	if !ok {
+		return Item{}, errors.New("not found")
+	}
+	return item, nil
 }
