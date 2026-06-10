@@ -6,8 +6,10 @@ import (
 	"image/color"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"gioui.org/app"
@@ -34,13 +36,6 @@ var (
 	ColGray    = color.NRGBA{R: 40, G: 40, B: 40, A: 255}
 )
 
-type Item struct {
-	Key       string    `json:"key"`
-	LongURL   string    `json:"long_url"`
-	Clicks    int       `json:"clicks"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
 type FormPanel struct {
 	urlInput   widget.Editor
 	aliasInput widget.Editor
@@ -60,17 +55,19 @@ type DisplayState struct {
 }
 
 type App struct {
-	window      *app.Window
-	theme       *material.Theme
-	storage     Repository
-	form        FormPanel
-	display     DisplayState
-	historyList layout.List
+	window       *app.Window
+	theme        *material.Theme
+	service      *LinkService
+	form         FormPanel
+	display      DisplayState
+	historyList  layout.List
+	mu           sync.Mutex
+	needsRefresh bool
 }
 
-func NewApp(repo Repository) *App {
+func NewApp(service *LinkService) *App {
 	return &App{
-		storage: repo,
+		service: service,
 		display: DisplayState{
 			copyMessage: "Copy",
 		},
@@ -82,21 +79,33 @@ func main() {
 
 	storagePath := os.Getenv("STORAGE_PATH")
 	if storagePath == "" {
-		storagePath = "links.json"
+		configDir, _ := os.UserConfigDir()
+		storagePath = filepath.Join(configDir, "Shortener", "links.db")
 	}
+	_ = os.MkdirAll(filepath.Dir(storagePath), 0755)
 
 	storage := NewStorage(storagePath)
-	a := NewApp(storage)
+	service := NewLinkService(storage)
+	a := NewApp(service)
 	a.historyList.Axis = layout.Vertical
 
-	a.refresh()
+	a.needsRefresh = true
+
+	service.OnUpdate(func() {
+		a.mu.Lock()
+		a.needsRefresh = true
+		a.mu.Unlock()
+		if a.window != nil {
+			a.window.Invalidate()
+		}
+	})
 
 	addr := os.Getenv("PORT")
 	if addr == "" {
 		addr = ":8080"
 	}
 
-	go a.serve(addr)
+	go startServer(addr, service)
 	go a.runWindow()
 
 	app.Main()
@@ -122,6 +131,12 @@ func (a *App) runWindow() {
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
 			a.events(gtx)
+			a.mu.Lock()
+			if a.needsRefresh {
+				a.refresh()
+				a.needsRefresh = false
+			}
+			a.mu.Unlock()
 			paint.Fill(gtx.Ops, ColBg)
 			a.draw(gtx)
 			e.Frame(gtx.Ops)
@@ -164,8 +179,10 @@ func (a *App) events(gtx layout.Context) {
 
 	for i := 0; i < len(a.display.deleteClicks); i++ {
 		if a.display.deleteClicks[i].Clicked(gtx) {
-			a.storage.Delete(a.display.historyItems[i].Key)
-			a.refresh()
+			a.service.Delete(a.display.historyItems[i].Key)
+			a.mu.Lock()
+			a.needsRefresh = true
+			a.mu.Unlock()
 		}
 	}
 }
@@ -174,13 +191,15 @@ func (a *App) process(gtx layout.Context) {
 	u := strings.TrimSpace(a.form.urlInput.Text())
 	al := strings.TrimSpace(a.form.aliasInput.Text())
 
-	k, err := a.Shorten(u, al)
+	k, err := a.service.Shorten(u, al)
 	if err != nil {
 		a.display.resultURL = err.Error()
 		a.display.isError = true
 		return
 	}
-	a.refresh()
+	a.mu.Lock()
+	a.needsRefresh = true
+	a.mu.Unlock()
 
 	a.display.resultURL = "http://localhost:8080/" + k
 	a.display.isError = false
@@ -404,7 +423,7 @@ func (a *App) layoutDeleteBtn(gtx layout.Context, btn *widget.Clickable) layout.
 }
 
 func (a *App) refresh() {
-	all := a.storage.GetAll()
+	all := a.service.GetAll()
 	keys := make([]string, 0, len(all))
 	for k := range all {
 		keys = append(keys, k)
@@ -430,23 +449,34 @@ func generateQR(text string) (paint.ImageOp, error) {
 	return paint.NewImageOp(q.Image(512)), nil
 }
 
-func (a *App) serve(addr string) {
-	http.ListenAndServe(addr, http.HandlerFunc(a.handleRedirect))
+func startServer(addr string, service *LinkService) {
+	http.ListenAndServe(addr, newRedirectHandler(service))
 }
 
-func (a *App) handleRedirect(w http.ResponseWriter, r *http.Request) {
-	key := strings.TrimPrefix(r.URL.Path, "/")
-	item, exists := a.storage.IncrementClicks(key)
+func isPrefetch(r *http.Request) bool {
+	return strings.HasPrefix(r.Header.Get("Sec-Purpose"), "prefetch") ||
+		r.Header.Get("Purpose") == "prefetch"
+}
 
-	if !exists {
-		w.WriteHeader(http.StatusNotFound)
-		fmt.Fprint(w, "Not found")
-		return
-	}
+func newRedirectHandler(service *LinkService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/")
 
-	a.refresh()
-	if a.window != nil {
-		a.window.Invalidate()
+		var item Item
+		var err error
+
+		if isPrefetch(r) {
+			item, err = service.Get(key)
+		} else {
+			item, err = service.GetAndRecordClick(key)
+		}
+
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, "Not found")
+			return
+		}
+
+		http.Redirect(w, r, item.LongURL, http.StatusFound)
 	}
-	http.Redirect(w, r, item.LongURL, http.StatusFound)
 }
