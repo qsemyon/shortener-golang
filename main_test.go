@@ -62,9 +62,14 @@ func (m *MockStorage) IncrementClicks(key string) (Item, bool) {
 	return item, true
 }
 
+func (m *MockStorage) Close() error {
+	return nil
+}
+
 func TestShorten(t *testing.T) {
 	storage := NewMockStorage()
-	appInstance := NewApp(storage)
+	service := NewLinkService(storage)
+	appInstance := NewApp(service)
 
 	tests := []struct {
 		name      string
@@ -109,7 +114,7 @@ func TestShorten(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			key, err := appInstance.Shorten(tt.rawURL, tt.customKey)
+			key, err := appInstance.service.Shorten(tt.rawURL, tt.customKey)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("Shorten() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -146,10 +151,11 @@ func TestShorten(t *testing.T) {
 }
 
 func TestFileStorage(t *testing.T) {
-	tmpFile := "test_links.json"
+	tmpFile := "test_links.db"
 	defer os.Remove(tmpFile)
 
 	s := NewStorage(tmpFile)
+	defer s.Close()
 
 	item := Item{LongURL: "https://golang.org", CreatedAt: time.Now()}
 
@@ -177,27 +183,30 @@ func TestFileStorage(t *testing.T) {
 
 	s.Set("persist", item)
 	s2 := NewStorage(tmpFile)
+	defer s2.Close()
 	if _, ok := s2.Get("persist"); !ok {
 		t.Error("persistence failed")
 	}
 }
 
 func TestStorageLoadError(t *testing.T) {
-	tmpFile := "bad_storage.json"
+	tmpFile := "bad_storage.db"
 	os.WriteFile(tmpFile, []byte("{invalid"), 0644)
 	defer os.Remove(tmpFile)
 
 	s := NewStorage(tmpFile)
+	defer s.Close()
 	if len(s.GetAll()) != 0 {
 		t.Error("expected empty storage on invalid file")
 	}
 }
 
 func TestFileStorageConcurrency(t *testing.T) {
-	tmpFile := "test_concurrency_links.json"
+	tmpFile := "test_concurrency_links.db"
 	defer os.Remove(tmpFile)
 
 	s := NewStorage(tmpFile)
+	defer s.Close()
 	var wg sync.WaitGroup
 	workers := 10
 	iterations := 10
@@ -224,10 +233,9 @@ func TestFileStorageConcurrency(t *testing.T) {
 		t.Error("stored keys should not be empty")
 	}
 }
-
 func TestServerRedirectAndClicksCount(t *testing.T) {
 	storage := NewMockStorage()
-	appInstance := NewApp(storage)
+	service := NewLinkService(storage)
 
 	item := Item{
 		LongURL:   "https://example.com/unique-path",
@@ -236,7 +244,7 @@ func TestServerRedirectAndClicksCount(t *testing.T) {
 	}
 	storage.Set("ex", item)
 
-	serverHandler := http.HandlerFunc(appInstance.handleRedirect)
+	serverHandler := newRedirectHandler(service)
 
 	t.Run("Redirect Existing Key", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "/ex", nil)
