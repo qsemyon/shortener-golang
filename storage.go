@@ -1,9 +1,10 @@
 package main
 
 import (
-	"encoding/json"
-	"os"
-	"sync"
+	"database/sql"
+	"time"
+
+	_ "github.com/glebarez/go-sqlite"
 )
 
 type Repository interface {
@@ -12,89 +13,82 @@ type Repository interface {
 	Delete(key string)
 	GetAll() map[string]Item
 	IncrementClicks(key string) (Item, bool)
+	Close() error
 }
 
-type FileStorage struct {
-	mu   sync.RWMutex
-	urls map[string]Item
-	path string
+type SQLiteStorage struct {
+	db *sql.DB
 }
 
-func NewStorage(path string) *FileStorage {
-	s := &FileStorage{
-		urls: make(map[string]Item),
-		path: path,
-	}
-	s.load()
-	return s
-}
-
-func (s *FileStorage) load() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	f, err := os.ReadFile(s.path)
+func NewStorage(path string) Repository {
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
-		return
+		panic(err)
 	}
-	_ = json.Unmarshal(f, &s.urls)
+
+	db.SetMaxOpenConns(1)
+
+	query := `
+	CREATE TABLE IF NOT EXISTS links (
+		key TEXT PRIMARY KEY,
+		long_url TEXT,
+		clicks INTEGER,
+		created_at TEXT
+	);`
+	_, _ = db.Exec(query)
+
+	return &SQLiteStorage{db: db}
 }
 
-func (s *FileStorage) save() {
-	if s.path == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	js, err := json.MarshalIndent(s.urls, "", " ")
+func (s *SQLiteStorage) Get(key string) (Item, bool) {
+	var item Item
+	var createdAt string
+	err := s.db.QueryRow("SELECT long_url, clicks, created_at FROM links WHERE key = ?", key).Scan(&item.LongURL, &item.Clicks, &createdAt)
 	if err != nil {
-		return
+		return Item{}, false
 	}
-	_ = os.WriteFile(s.path, js, 0644)
+	item.Key = key
+	item.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
+	return item, true
 }
 
-func (s *FileStorage) Get(key string) (Item, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	item, ok := s.urls[key]
-	return item, ok
+func (s *SQLiteStorage) Set(key string, item Item) {
+	_, _ = s.db.Exec("INSERT OR REPLACE INTO links (key, long_url, clicks, created_at) VALUES (?, ?, ?, ?)",
+		key, item.LongURL, item.Clicks, item.CreatedAt.Format(time.RFC3339))
 }
 
-func (s *FileStorage) Set(key string, item Item) {
-	s.mu.Lock()
-	s.urls[key] = item
-	s.mu.Unlock()
-	s.save()
+func (s *SQLiteStorage) Delete(key string) {
+	_, _ = s.db.Exec("DELETE FROM links WHERE key = ?", key)
 }
 
-func (s *FileStorage) Delete(key string) {
-	s.mu.Lock()
-	delete(s.urls, key)
-	s.mu.Unlock()
-	s.save()
-}
-
-func (s *FileStorage) GetAll() map[string]Item {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	copied := make(map[string]Item, len(s.urls))
-	for k, v := range s.urls {
-		copied[k] = v
+func (s *SQLiteStorage) GetAll() map[string]Item {
+	rows, err := s.db.Query("SELECT key, long_url, clicks, created_at FROM links")
+	if err != nil {
+		return make(map[string]Item)
 	}
-	return copied
+	defer rows.Close()
+
+	items := make(map[string]Item)
+	for rows.Next() {
+		var key, createdAt string
+		var item Item
+		if err := rows.Scan(&key, &item.LongURL, &item.Clicks, &createdAt); err == nil {
+			item.Key = key
+			item.CreatedAt, _ = time.Parse(time.RFC3339, createdAt)
+			items[key] = item
+		}
+	}
+	return items
 }
 
-func (s *FileStorage) IncrementClicks(key string) (Item, bool) {
-	s.mu.Lock()
-	item, ok := s.urls[key]
-	if ok {
-		item.Clicks++
-		s.urls[key] = item
+func (s *SQLiteStorage) IncrementClicks(key string) (Item, bool) {
+	_, err := s.db.Exec("UPDATE links SET clicks = clicks + 1 WHERE key = ?", key)
+	if err != nil {
+		return Item{}, false
 	}
-	s.mu.Unlock()
-	if ok {
-		s.save()
-	}
-	return item, ok
+	return s.Get(key)
+}
+
+func (s *SQLiteStorage) Close() error {
+	return s.db.Close()
 }
